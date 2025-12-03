@@ -1,13 +1,28 @@
 # spiders/alkoteka_spider.py
+"""
+Scrapy Spider для парсинга товаров с сайта alkoteka.com.
+
+Этот паук использует внутренний API сайта для получения информации о товарах
+в заданных категориях с учетом региона Краснодар.
+"""
 import scrapy
 import time
 import re
 import os
-from urllib.parse import urljoin
+import json
+from urllib.parse import urljoin, urlparse
 from ..items import AlkotekaItem
 
 
 class AlkotekaSpider(scrapy.Spider):
+    """
+    Паук для парсинга товаров с сайта alkoteka.com.
+
+    Использует внутренний API сайта для получения информации о товарах
+    с учетом региона (Краснодар). Поддерживает загрузку URL-ов из файла,
+    пагинацию, прокси и обработку ошибок.
+    """
+
     name = "alkoteka"
     allowed_domains = ["alkoteka.com"]
 
@@ -16,11 +31,30 @@ class AlkotekaSpider(scrapy.Spider):
     START_URLS = [
         "https://alkoteka.com/catalog/slaboalkogolnye-napitki-2",
         "https://alkoteka.com/catalog/vino",
-        "https://alkoteka.com/catalog/krepkie-napitki"
+        "https://alkoteka.com/catalog/tekila"
     ]
+
+    # UUID города Краснодар
+    CITY_UUID = "4a70f9e0-46ae-11e7-83ff-00155d026416"
+
+    def __init__(self, *args, **kwargs):
+        """
+        Инициализация паука.
+
+        Загружает настройки и URL-ы для парсинга.
+        """
+        super(AlkotekaSpider, self).__init__(*args, **kwargs)
+
+        # Инициализируем атрибуты для сбора статистики
+        self.items_scraped = 0
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
+        """
+        Метод для инициализации паука через crawler.
+
+        Позволяет загружать URL-ы из файла и настраивать логику загрузки.
+        """
         spider = super(AlkotekaSpider, cls).from_crawler(crawler, *args, **kwargs)
         # Поддержка загрузки URL из файла
         urls_file = crawler.settings.get('URLS_FILE', None)
@@ -34,533 +68,350 @@ class AlkotekaSpider(scrapy.Spider):
         return spider
 
     def start_requests(self):
+        """
+        Инициализирует начальные запросы к API.
+
+        Преобразует URL-ы категорий в API-запросы и отправляет их.
+        """
         for url in self.START_URLS:
-            self.logger.info(f"Starting request to: {url}")
-            yield scrapy.Request(url=url.strip(), callback=self.parse)
+            # Преобразуем URL категории в API endpoint
+            category_slug = url.split('/')[-1]
+            api_url = self._build_api_url(category_slug, page=1)
 
-    def parse(self, response):
-        """Парсинг каталога товаров"""
-        self.logger.info(f"Parsing category page: {response.url}")
-        
-        # Множественные селекторы для ссылок на товары
-        product_links = []
-        
-        # Попытка 1: Стандартные селекторы alkoteka.com
-        product_links = response.css('a[href*="/product/"]::attr(href)').getall()
-        
-        # Попытка 2: Альтернативные селекторы
-        if not product_links:
-            product_links = response.css('.catalog-item a::attr(href), .product-card a::attr(href)').getall()
-        
-        # Попытка 3: Поиск по data-атрибутам
-        if not product_links:
-            product_links = response.css('[data-product-url]::attr(data-product-url)').getall()
-        
-        # Убираем дубликаты и нормализуем ссылки
-        unique_links = []
-        seen = set()
-        for link in product_links:
-            if link:
-                absolute_link = response.urljoin(link)
-                if absolute_link not in seen:
-                    seen.add(absolute_link)
-                    unique_links.append(absolute_link)
+            self.logger.info(f"Starting API request to: {api_url}")
+            yield scrapy.Request(
+                url=api_url,
+                callback=self.parse_api,
+                meta={'page': 1, 'category_slug': category_slug},
+                errback=self.handle_error
+            )
 
-        self.logger.info(f"Found {len(unique_links)} unique product links on page {response.url}")
+    def _build_api_url(self, category_slug, page=1):
+        """
+        Строит URL для API-запроса.
 
-        for link in unique_links:
-            yield response.follow(link, callback=self.parse_product)
+        Args:
+            category_slug (str): Слаг категории
+            page (int): Номер страницы
 
-        # Пагинация - множественные варианты селекторов
-        next_page_link = None
-        
-        # Попытка 1: Стандартные селекторы пагинации
-        next_page_link = response.css('a.pagination__next::attr(href), a.pagination-next::attr(href)').get()
-        
-        # Попытка 2: По rel="next"
-        if not next_page_link:
-            next_page_link = response.css('a[rel="next"]::attr(href)').get()
-        
-        # Попытка 3: По тексту "Следующая" или "Далее"
-        if not next_page_link:
-            next_page_link = response.xpath('//a[contains(text(), "Следующая") or contains(text(), "Далее")]/@href').get()
-        
-        # Попытка 4: По классу со стрелкой
-        if not next_page_link:
-            next_page_link = response.css('.pagination__arrow--next::attr(href), .pagination-arrow--next::attr(href)').get()
+        Returns:
+            str: Полный URL для API-запроса
+        """
+        per_page = self.settings.get('API_PER_PAGE', 50)
+        return f"https://alkoteka.com/web-api/v1/product?city_uuid={self.CITY_UUID}&page={page}&per_page={per_page}&root_category_slug={category_slug}"
 
-        if next_page_link:
-            absolute_next_page = response.urljoin(next_page_link)
-            self.logger.info(f"Following next page: {absolute_next_page}")
-            yield response.follow(absolute_next_page, callback=self.parse)
+    def parse_api(self, response):
+        """
+        Парсинг ответа от API.
 
-    def parse_product(self, response):
-        """Парсинг страницы товара"""
-        self.logger.info(f"Parsing product page: {response.url}")
-        item = AlkotekaItem()
+        Обрабатывает JSON-ответ от API и извлекает информацию о товарах.
+        Обрабатывает пагинацию и возможные ошибки.
 
-        # 1. Timestamp
-        item['timestamp'] = int(time.time())
+        Args:
+            response: Ответ от сервера
+        """
+        self.logger.info(f"Parsing API response: {response.url}")
 
-        # 2. RPC (Уникальный код)
-        # Попробуем извлечь ID из URL или из data-аттрибута
-        rpc = None
-        # Попытка 1: Извлечь из URL (обычно после последнего /product/)
-        url_match = re.search(r'/product/(\d+)', response.url)
-        if url_match:
-            rpc = url_match.group(1)
-        # Попытка 2: Извлечь из data-аттрибута (если есть)
-        if not rpc:
-            rpc = response.css('div[data-product-id]::attr(data-product-id)').get()
-        # Fallback: используем URL как RPC
-        if not rpc:
-            rpc = response.url
+        try:
+            data = json.loads(response.text)
+        except json.JSONDecodeError as e:
+            self.logger.error(f"Could not decode JSON from {response.url}: {e}")
+            return
 
-        item['RPC'] = str(rpc)
+        if not data.get('success', False):
+            self.logger.error(f"API request failed: {response.url}")
+            return
 
-        # 3. URL
-        item['url'] = response.url
+        results = data.get('results', [])
+        self.logger.info(f"Found {len(results)} products in response")
 
-        # 4. Title + Volume/Color correction
-        # Множественные селекторы для заголовка
-        raw_title = response.css('h1::text, h1.product-title::text, .product-title h1::text').get()
-        if not raw_title:
-            raw_title = response.css('h1 *::text').getall()
-            raw_title = ' '.join([t.strip() for t in raw_title if t.strip()])
-        raw_title = raw_title.strip() if raw_title else ""
+        # Обработка товаров из API
+        for product in results:
+            item = self._create_item_from_product(product, response.meta['category_slug'])
+            if item:
+                self.items_scraped += 1
+                yield item
 
-        # Ищем объем/вес или цвет в характеристиках
-        title_lower = raw_title.lower()
-        volume = None
-        color = None
+        # Проверяем пагинацию
+        meta_info = data.get('meta', {})
+        has_more_pages = meta_info.get('has_more_pages', False)
+        current_page = response.meta['page']
 
-        # Ищем объем в таблице характеристик (множественные варианты)
-        volume_selectors = [
-            '//th[contains(text(), "Объем")]/following-sibling::td//text()',
-            '//th[contains(text(), "Емкость")]/following-sibling::td//text()',
-            '//td[contains(text(), "Объем")]/following-sibling::td//text()',
-            '//*[contains(@class, "volume")]//text()',
-        ]
-        for selector in volume_selectors:
-            volume_text = response.xpath(selector).getall()
-            if volume_text:
-                volume = " ".join([v.strip() for v in volume_text if v.strip()])
-                break
+        if has_more_pages:
+            next_page = current_page + 1
+            category_slug = response.meta['category_slug']
+            next_api_url = self._build_api_url(category_slug, page=next_page)
 
-        # Ищем цвет (если применимо)
-        color_selectors = [
-            '//th[contains(text(), "Цвет")]/following-sibling::td//text()',
-            '//td[contains(text(), "Цвет")]/following-sibling::td//text()',
-            '//*[contains(@class, "color")]//text()',
-        ]
-        for selector in color_selectors:
-            color_text = response.xpath(selector).getall()
-            if color_text:
-                color = " ".join([c.strip() for c in color_text if c.strip()])
-                break
+            self.logger.info(f"Following next page: {next_page}")
+            yield scrapy.Request(
+                url=next_api_url,
+                callback=self.parse_api,
+                meta={'page': next_page, 'category_slug': category_slug},
+                errback=self.handle_error
+            )
 
-        clean_title = raw_title
-        # Добавляем объем, если он найден и не входит в заголовок
-        if volume and volume.lower() not in title_lower:
-            clean_title = f"{raw_title}, {volume.strip()}"
-        # Добавляем цвет, если он найден и не входит в заголовок (приоритет у объема)
-        elif color and color.lower() not in title_lower:
-            clean_title = f"{raw_title}, {color.strip()}"
+    def _create_item_from_product(self, product, category_slug):
+        """
+        Создает объект Item из данных продукта API.
 
-        item['title'] = clean_title if clean_title else "Без названия"
+        Args:
+            product (dict): Данные продукта из API
+            category_slug (str): Слаг категории
 
-        # 5. Marketing tags
-        # Ищем бейджики типа "Акция", "Хит", "Популярный" (только текстовые, не изображения)
+        Returns:
+            AlkotekaItem: Сформированный объект товара
+        """
+        try:
+            # Создаем объект товара
+            item = AlkotekaItem()
+
+            # 1. Timestamp
+            item['timestamp'] = int(time.time())
+
+            # 2. RPC (Уникальный код)
+            item['RPC'] = self._safe_str(product.get('vendor_code', product.get('uuid', '')), default='')
+
+            # 3. URL
+            item['url'] = self._safe_str(product.get('product_url', ''), default='')
+
+            # 4. Title
+            title = self._safe_str(product.get('name', ''), default='Без названия')
+            # Если в карточке товара указан цвет или объем, но их нет в названии,
+            # добавляем их в title в формате: "{Название}, {Цвет или Объем}"
+            volume = self._safe_str(product.get('volume', ''), default=None)
+            color = self._safe_str(product.get('color', ''), default=None)
+
+            if volume and volume.lower() not in title.lower():
+                title = f"{title}, {volume.strip()}"
+            elif color and color.lower() not in title.lower():
+                title = f"{title}, {color.strip()}"
+
+            item['title'] = title
+
+            # 5. Marketing tags
+            item['marketing_tags'] = self._extract_marketing_tags(product)
+
+            # 6. Brand
+            item['brand'] = self._extract_brand(product)
+
+            # 7. Section
+            item['section'] = [category_slug.replace('-', ' ').title()]
+
+            # 8. Price data
+            item['price_data'] = self._extract_price_data(product)
+
+            # 9. Stock
+            quantity = self._safe_int(product.get('quantity_total', 0), default=0)
+            item['stock'] = {
+                "in_stock": quantity > 0,
+                "count": quantity
+            }
+
+            # 10. Assets
+            item['assets'] = self._extract_assets(product)
+
+            # 11. Metadata
+            item['metadata'] = self._extract_metadata(product)
+
+            # 12. Variants
+            variants = product.get('variants', [])
+            item['variants'] = len(variants) if variants else 1
+
+            return item
+
+        except Exception as e:
+            self.logger.error(f"Error creating item from product: {e}, product: {product}")
+            return None
+
+    def _safe_str(self, value, default=''):
+        """
+        Безопасное преобразование значения к строке.
+
+        Args:
+            value: Значение для преобразования
+            default: Значение по умолчанию
+
+        Returns:
+            str: Преобразованное значение или значение по умолчанию
+        """
+        if value is None:
+            return default
+        return str(value).strip()
+
+    def _safe_int(self, value, default=0):
+        """
+        Безопасное преобразование значения к целому числу.
+
+        Args:
+            value: Значение для преобразования
+            default: Значение по умолчанию
+
+        Returns:
+            int: Преобразованное значение или значение по умолчанию
+        """
+        if value is None:
+            return default
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return default
+
+    def _safe_float(self, value, default=0.0):
+        """
+        Безопасное преобразование значения к числу с плавающей точкой.
+
+        Args:
+            value: Значение для преобразования
+            default: Значение по умолчанию
+
+        Returns:
+            float: Преобразованное значение или значение по умолчанию
+        """
+        if value is None:
+            return default
+        try:
+            # Сначала преобразуем в строку, чтобы обработать числа в виде строк
+            str_value = str(value).strip()
+            if str_value == '':
+                return default
+            return float(str_value)
+        except (ValueError, TypeError):
+            return default
+
+    def _extract_marketing_tags(self, product):
+        """
+        Извлекает маркетинговые теги из данных продукта.
+
+        Args:
+            product (dict): Данные продукта из API
+
+        Returns:
+            list: Список маркетинговых тегов
+        """
+        action_labels = product.get('action_labels', [])
+        filter_labels = product.get('filter_labels', [])
+        all_labels = action_labels + filter_labels
+
         tags = []
-        # Селекторы для текстовых тегов
-        tag_selectors = [
-            '.product-badge::text',
-            '.badge::text',
-            '.label--action::text',
-            '.marketing-tag::text',
-            '[class*="badge"]::text',
-            '[class*="tag"]::text',
-            '[class*="label"]::text',
-        ]
-        for selector in tag_selectors:
-            found_tags = response.css(selector).getall()
-            tags.extend([t.strip() for t in found_tags if t.strip()])
-        
-        # Убираем дубликаты
-        unique_tags = list(dict.fromkeys(tags))
-        item['marketing_tags'] = unique_tags if unique_tags else []
+        for label in all_labels:
+            tag_name = label.get('name')
+            if tag_name:
+                tags.append(str(tag_name))
 
-        # 6. Brand
-        # Множественные варианты поиска бренда
-        brand = None
-        
-        # Попытка 1: Из характеристик
-        brand_selectors = [
-            '//th[contains(text(), "Бренд")]/following-sibling::td//a/text()',
-            '//th[contains(text(), "Бренд")]/following-sibling::td/text()',
-            '//td[contains(text(), "Бренд")]/following-sibling::td//text()',
-            '//*[contains(@class, "brand")]//text()',
-        ]
-        for selector in brand_selectors:
-            brand = response.xpath(selector).get()
-            if brand:
-                brand = brand.strip()
-                break
-        
-        # Попытка 2: Из хлебных крошек
-        if not brand:
-            brand = response.css('.breadcrumbs a[href*="/brand/"]::text, .breadcrumb a[href*="/brand/"]::text').get()
-            if brand:
-                brand = brand.strip()
-        
-        # Попытка 3: Из метаданных
-        if not brand:
-            brand = response.css('meta[property="product:brand"]::attr(content)').get()
-            if brand:
-                brand = brand.strip()
-        
-        item['brand'] = brand if brand else "Не указан"
+        # Убираем дубликаты, сохраняя порядок
+        unique_tags = []
+        seen = set()
+        for tag in tags:
+            if tag not in seen:
+                seen.add(tag)
+                unique_tags.append(tag)
 
-        # 7. Section (Хлебные крошки)
-        section = []
-        
-        # Множественные селекторы для хлебных крошек
-        breadcrumb_selectors = [
-            '.breadcrumbs__item a::text',
-            '.breadcrumb a::text',
-            'nav[aria-label="breadcrumb"] a::text',
-            '.breadcrumbs a::text',
-            'ol.breadcrumb li a::text',
-        ]
-        
-        for selector in breadcrumb_selectors:
-            breadcrumbs = response.css(selector).getall()
-            if breadcrumbs:
-                section = [b.strip() for b in breadcrumbs if b.strip()]
-                break
-        
-        # Убираем "Главная", "Home" и текущее название товара
-        exclude_words = ['главная', 'home', 'главная страница']
-        section = [s for s in section if s.lower() not in exclude_words]
-        
-        # Убираем название товара из секций (оно может быть в последней крошке)
-        if section and raw_title and section[-1].lower() == raw_title.lower():
-            section = section[:-1]
-        
-        item['section'] = section if section else []
+        return unique_tags
 
-        # 8. Price Data
-        def clean_price(price_str):
-            """Очистка и парсинг цены из строки"""
-            if not price_str:
-                return 0.0
-            # Удаляем всё, кроме цифр, точек и запятых
-            digits = re.sub(r'[^\d.,]', '', str(price_str).replace(' ', '').replace('\xa0', ''))
-            # Заменяем запятую на точку для корректного парсинга float
-            digits = digits.replace(',', '.')
-            try:
-                return float(digits)
-            except (ValueError, AttributeError):
-                self.logger.warning(f"Could not parse price: {price_str}")
-                return 0.0
+    def _extract_brand(self, product):
+        """
+        Извлекает бренд из данных продукта.
 
-        # Множественные селекторы для текущей цены
-        price_current_raw = None
-        current_price_selectors = [
-            '.product-price__current::text',
-            '.price-current::text',
-            '.current-price::text',
-            '[class*="price-current"]::text',
-            '[class*="price__current"]::text',
-            '.product-price .price::text',
-            'span[itemprop="price"]::text',
-            'meta[itemprop="price"]::attr(content)',
-        ]
-        for selector in current_price_selectors:
-            price_current_raw = response.css(selector).get()
-            if price_current_raw:
-                break
+        Args:
+            product (dict): Данные продукта из API
 
-        # Множественные селекторы для старой цены
-        price_old_raw = None
-        old_price_selectors = [
-            '.product-price__old::text',
-            '.price-old::text',
-            '.original-price::text',
-            '[class*="price-old"]::text',
-            '[class*="price__old"]::text',
-            '.product-price .old-price::text',
-        ]
-        for selector in old_price_selectors:
-            price_old_raw = response.css(selector).get()
-            if price_old_raw:
-                break
+        Returns:
+            str: Название бренда
+        """
+        # Пытаемся получить бренд разными способами
+        brand = (
+            product.get('vendor', {}).get('name') or
+            product.get('brand') or
+            product.get('producer') or
+            'Не указан'
+        )
+        return self._safe_str(brand, default='Не указан')
 
-        current_price = clean_price(price_current_raw)
-        original_price = clean_price(price_old_raw) if price_old_raw else current_price
+    def _extract_price_data(self, product):
+        """
+        Извлекает данные о ценах из данных продукта.
 
-        # Если текущая цена не найдена, пробуем найти любую цену
-        if current_price == 0.0:
-            any_price = response.css('[class*="price"]::text').get()
-            current_price = clean_price(any_price)
-            original_price = current_price
+        Args:
+            product (dict): Данные продукта из API
+
+        Returns:
+            dict: Словарь с информацией о ценах
+        """
+        current_price = self._safe_float(product.get('price', 0), default=0.0)
+        original_price = self._safe_float(product.get('prev_price', current_price), default=current_price)
 
         sale_tag = ""
         if original_price > current_price and original_price > 0:
             discount = int(((original_price - current_price) / original_price) * 100)
             sale_tag = f"Скидка {discount}%"
 
-        item['price_data'] = {
+        return {
             "current": current_price,
             "original": original_price,
             "sale_tag": sale_tag
         }
 
-        # 9. Stock
-        # Определение наличия товара
-        is_in_stock = False
-        count = 0
+    def _extract_assets(self, product):
+        """
+        Извлекает информацию об изображениях и других ассетах.
 
-        # Индикаторы отсутствия товара
-        out_of_stock_texts = [
-            'нет в наличии',
-            'недоступен',
-            'распродан',
-            'out of stock',
-            'unavailable',
-        ]
-        
-        # Проверяем наличие кнопки "Купить" (не отключена)
-        buy_button = response.css('button[class*="buy"]:not([disabled]), a[class*="buy"]:not([disabled])').get()
-        
-        # Проверяем текстовые индикаторы наличия
-        stock_text = ' '.join(response.css('[class*="stock"], [class*="availability"]::text').getall()).lower()
-        
-        # Проверяем наличие текста "в наличии"
-        in_stock_texts = ['в наличии', 'available', 'есть в наличии']
-        has_in_stock_text = any(text in stock_text for text in in_stock_texts)
-        has_out_of_stock_text = any(text in stock_text for text in out_of_stock_texts)
-        
-        # Логика определения наличия
-        if buy_button and not has_out_of_stock_text:
-            is_in_stock = True
-        elif has_in_stock_text:
-            is_in_stock = True
-        elif has_out_of_stock_text:
-            is_in_stock = False
-        else:
-            # По умолчанию считаем, что товар в наличии, если есть кнопка покупки
-            is_in_stock = bool(buy_button)
+        Args:
+            product (dict): Данные продукта из API
 
-        # Попытка извлечь количество (обычно не доступно)
-        count_text = response.css('[class*="count"], [class*="quantity"]::text').get()
-        if count_text:
-            count_match = re.search(r'(\d+)', count_text)
-            if count_match:
-                try:
-                    count = int(count_match.group(1))
-                except ValueError:
-                    count = 0
-
-        item['stock'] = {
-            "in_stock": is_in_stock,
-            "count": count
+        Returns:
+            dict: Словарь с информацией об ассетах
+        """
+        image_url = self._safe_str(product.get('image_url', ''), default='')
+        return {
+            "main_image": image_url,
+            "set_images": [image_url] if image_url else [],
+            "view360": [],
+            "video": []
         }
 
-        # 10. Assets (Images)
-        # Основное изображение
-        main_img_src = None
-        main_img_selectors = [
-            '.product-gallery__main-img img::attr(src)',
-            '.product-image img::attr(src)',
-            '.product-photo img::attr(src)',
-            '[class*="main-image"] img::attr(src)',
-            '[class*="product-image"] img::attr(src)',
-            'img[itemprop="image"]::attr(src)',
-            'meta[property="og:image"]::attr(content)',
-        ]
-        for selector in main_img_selectors:
-            main_img_src = response.css(selector).get()
-            if main_img_src:
-                break
-        
-        # Если не нашли через src, пробуем data-src (lazy loading)
-        if not main_img_src:
-            main_img_src = response.css('img[class*="product"]::attr(data-src), img[class*="product"]::attr(data-lazy)').get()
-        
-        main_img_url = urljoin(response.url, main_img_src) if main_img_src else ""
+    def _extract_metadata(self, product):
+        """
+        Извлекает метаданные из данных продукта.
 
-        # Собираем все изображения товара
-        set_img_srcs = []
-        
-        # Попытка 1: Галерея миниатюр
-        gallery_selectors = [
-            '.product-gallery__thumb img::attr(src)',
-            '.product-gallery img::attr(src)',
-            '.gallery img::attr(src)',
-            '[class*="gallery"] img::attr(src)',
-        ]
-        for selector in gallery_selectors:
-            set_img_srcs = response.css(selector).getall()
-            if set_img_srcs:
-                break
-        
-        # Попытка 2: Все изображения товара
-        if not set_img_srcs:
-            set_img_srcs = response.css('[class*="product"] img::attr(src), [class*="product"] img::attr(data-src)').getall()
-        
-        # Убираем дубликаты и добавляем основное изображение
-        unique_images = []
-        seen_images = set()
-        if main_img_src:
-            unique_images.append(main_img_src)
-            seen_images.add(main_img_src)
-        
-        for img_src in set_img_srcs:
-            if img_src and img_src not in seen_images:
-                unique_images.append(img_src)
-                seen_images.add(img_src)
-        
-        # Если не нашли изображения, используем основное
-        if not unique_images and main_img_src:
-            unique_images = [main_img_src]
-        
-        set_img_urls = [urljoin(response.url, src) for src in unique_images if src]
-        
-        # View360 и видео (обычно не доступны без JS)
-        view360 = []
-        video = []
-        
-        # Попытка найти view360
-        view360_srcs = response.css('[class*="360"], [class*="view360"] img::attr(src)').getall()
-        view360 = [urljoin(response.url, src) for src in view360_srcs if src]
-        
-        # Попытка найти видео
-        video_srcs = response.css('video::attr(src), [class*="video"] video::attr(src)').getall()
-        video = [urljoin(response.url, src) for src in video_srcs if src]
+        Args:
+            product (dict): Данные продукта из API
 
-        item['assets'] = {
-            "main_image": main_img_url,
-            "set_images": set_img_urls,
-            "view360": view360,
-            "video": video
+        Returns:
+            dict: Словарь с метаданными
+        """
+        metadata = {"__description": self._safe_str(product.get('description', ''), default='')}
+
+        # Добавим все характеристики из API, исключая основные поля
+        excluded_keys = {
+            'name', 'price', 'prev_price', 'image_url', 'product_url',
+            'vendor_code', 'uuid', 'volume', 'color', 'description',
+            'action_labels', 'filter_labels', 'vendor', 'quantity_total',
+            'variants'
         }
 
-        # 11. Metadata
-        metadata = {}
-        
-        # Описание товара
-        description = ""
-        description_selectors = [
-            '.product-description__text *::text',
-            '.product-description *::text',
-            '[class*="description"] *::text',
-            'meta[name="description"]::attr(content)',
-            'meta[property="og:description"]::attr(content)',
-        ]
-        for selector in description_selectors:
-            description_parts = response.css(selector).getall()
-            if description_parts:
-                description = " ".join([p.strip() for p in description_parts if p.strip()])
-                break
-        
-        metadata['__description'] = description if description else ""
+        for key, value in product.items():
+            if key not in excluded_keys:
+                if value is not None:
+                    if isinstance(value, (str, int, float, bool)):
+                        metadata[key] = str(value)
+                    elif isinstance(value, dict):
+                        try:
+                            metadata[key] = json.dumps(value, ensure_ascii=False)
+                        except TypeError:
+                            metadata[key] = str(value)
+                    elif isinstance(value, list):
+                        try:
+                            metadata[key] = ', '.join(str(item) for item in value)
+                        except TypeError:
+                            metadata[key] = str(value)
 
-        # Характеристики товара
-        # Множественные варианты поиска характеристик
-        
-        # Вариант 1: Таблица характеристик (tr с th и td)
-        characteristic_rows = response.css('table tr, .product-characteristics__item, .product-params__item, [class*="characteristics"] tr').getall()
-        
-        for row_html in characteristic_rows:
-            row = scrapy.Selector(text=row_html)
-            
-            # Извлечение ключа и значения
-            key_elem = None
-            val_elem = None
-            
-            # Попытка 1: th/td структура
-            key_elem = row.css('th::text, td:first-child::text, td:first-child strong::text').get()
-            val_elem = row.css('td:last-child::text, td:nth-child(2)::text, td:last-child *::text').getall()
-            
-            # Попытка 2: div структура
-            if not key_elem:
-                key_elem = row.css('.product-characteristics__name::text, .param-name::text, [class*="name"]::text').get()
-                val_elem = row.css('.product-characteristics__value::text, .param-value::text, [class*="value"]::text').getall()
-            
-            # Попытка 3: dl/dt/dd структура
-            if not key_elem:
-                key_elem = row.css('dt::text, dt *::text').get()
-                val_elem = row.css('dd::text, dd *::text').getall()
+        return metadata
 
-            if key_elem and val_elem:
-                key = key_elem.strip().replace(':', '').strip()
-                val = " ".join([v.strip() for v in val_elem if v.strip()])
-                if key and val:
-                    metadata[key] = val
+    def handle_error(self, failure):
+        """
+        Обработчик ошибок для запросов.
 
-        # Вариант 2: Список характеристик (ul/li или div)
-        if not metadata or len(metadata) <= 1:  # Если нашли только описание
-            list_items = response.css('[class*="characteristics"] li, [class*="params"] li, [class*="specs"] li').getall()
-            for item_html in list_items:
-                item = scrapy.Selector(text=item_html)
-                text = ' '.join(item.css('::text').getall()).strip()
-                if ':' in text:
-                    parts = text.split(':', 1)
-                    if len(parts) == 2:
-                        key = parts[0].strip()
-                        val = parts[1].strip()
-                        if key and val:
-                            metadata[key] = val
-
-        # Добавляем дополнительные метаданные, если они есть
-        # Артикул
-        if 'Артикул' not in metadata and 'Код товара' not in metadata:
-            article = response.css('[class*="article"], [class*="sku"]::text').get()
-            if article:
-                metadata['Артикул'] = article.strip()
-        
-        # Страна производитель (если не найдена в характеристиках)
-        if 'Страна' not in metadata and 'Страна производитель' not in metadata:
-            country = response.css('[class*="country"]::text').get()
-            if country:
-                metadata['Страна'] = country.strip()
-
-        item['metadata'] = metadata
-
-        # 12. Variants
-        # Варианты товара (только цвет или объем/масса, размер не считается)
-        variants_count = 0
-        
-        # Ищем варианты по объему/массе
-        volume_variants = response.css('[class*="volume"], [class*="capacity"], [class*="weight"], [class*="mass"]').getall()
-        
-        # Ищем варианты по цвету
-        color_variants = response.css('[class*="color"], [class*="colour"]').getall()
-        
-        # Ищем варианты в общих селекторах
-        variant_selectors = [
-            '.product-modifications__item',
-            '.variant-item',
-            '.product-variants__item',
-            '[class*="variant"]',
-            '[class*="modification"]',
-            'select[name*="volume"], select[name*="color"], select[name*="capacity"] option',
-        ]
-        
-        all_variants = set()
-        for selector in variant_selectors:
-            variants = response.css(selector).getall()
-            all_variants.update(variants)
-        
-        # Считаем уникальные варианты
-        variants_count = len(all_variants) if all_variants else 0
-        
-        # Если варианты найдены через объем или цвет, используем их
-        if volume_variants or color_variants:
-            variants_count = max(len(volume_variants), len(color_variants))
-        
-        # Если варианты не найдены, у товара 1 вариант (он сам)
-        item['variants'] = variants_count if variants_count > 0 else 1
-
-        yield item
+        Args:
+            failure: Объект ошибки от Twisted
+        """
+        self.logger.error(f"Request failed: {failure.request.url} - {failure.value}")

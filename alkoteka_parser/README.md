@@ -1,27 +1,27 @@
 # Парсер для alkoteka.com
 
-Парсер на базе Scrapy для сбора информации о товарах с сайта alkoteka.com.
+Парсер на базе Scrapy для сбора информации о товарах с сайта alkoteka.com с учетом региона Краснодар.
 
-## Возможности
+## Основные возможности
 
-- ✅ Парсинг товаров из заданных категорий
+- ✅ Парсинг товаров из заданных категорий через внутренний API
+- ✅ Учет региона Краснодар (через UUID в API-запросах)
 - ✅ Поддержка пагинации
-- ✅ Установка региона (Краснодар) через cookies
 - ✅ Поддержка прокси (опционально)
 - ✅ Загрузка списка URL из файла
 - ✅ Сбор всех обязательных полей согласно требованиям
 - ✅ Экспорт данных в JSON
-
-## Установка
-
-1. Установите зависимости:
-```bash
-pip install scrapy
-```
-
-2. Убедитесь, что вы находитесь в корневой директории проекта.
+- ✅ Юнит-тесты для основной логики
+- ✅ Интеграционные тесты
+- ✅ Безопасная обработка данных с валидацией типов
 
 ## Использование
+
+### Установка
+
+```bash
+pip install -r requirements.txt
+```
 
 ### Базовый запуск
 
@@ -33,21 +33,20 @@ scrapy crawl alkoteka -O result.json
 
 1. Создайте файл `urls.txt` (или используйте `urls_example.txt` как шаблон)
 2. Добавьте ссылки на категории (по одной на строку)
-3. Запустите парсер с указанием файла:
+3. Установите `URLS_FILE = 'urls.txt'` в `settings.py`
+4. Запустите парсер:
 
 ```bash
-# В settings.py установите URLS_FILE = 'urls.txt'
-# Или передайте через командную строку (требует модификации)
 scrapy crawl alkoteka -O result.json
 ```
 
 ### Использование прокси
 
-1. Раскомментируйте строку в `settings.py`:
+1. Убедитесь, что `RandomProxyMiddleware` включен в `settings.py`:
 ```python
 DOWNLOADER_MIDDLEWARES = {
     'alkoteka_parser.middlewares.AlkotekaRegionMiddleware': 543,
-    'alkoteka_parser.middlewares.RandomProxyMiddleware': 544,  # Раскомментировать
+    'alkoteka_parser.middlewares.RandomProxyMiddleware': 544,
 }
 ```
 
@@ -97,29 +96,50 @@ PROXY_LIST = [
 }
 ```
 
-## Настройки
+## Тестирование
 
-Основные настройки находятся в `alkoteka_parser/settings.py`:
+Запуск юнит-тестов:
+```bash
+python -m pytest tests/unit/ -v
+```
 
-- `DOWNLOAD_DELAY` - задержка между запросами (по умолчанию 1.5 сек)
-- `CONCURRENT_REQUESTS` - количество одновременных запросов (по умолчанию 4)
-- `PROXY_LIST` - список прокси
-- `URLS_FILE` - путь к файлу со списком URL
+Запуск интеграционных тестов:
+```bash
+python -m pytest tests/integration/ -v
+```
 
-## Особенности
+## Архитектура
 
-- Парсер автоматически устанавливает регион Краснодар через cookies
-- Используются множественные селекторы для повышения надежности
-- Все обязательные поля имеют значения по умолчанию
-- Поддержка обработки ошибок и повторных попыток
+```
+├── scrapy.cfg
+├── requirements.txt
+├── README.md
+├── urls.txt                 # Файл со списком URL (пример)
+├── urls_example.txt         # Пример файла с URL-ами
+├── script/
+│   └── run_tests.sh        # Скрипт для запуска всех тестов
+├── alkoteka_parser/         # Основной модуль
+│   ├── __init__.py
+│   ├── items.py
+│   ├── middlewares.py
+│   ├── settings.py
+│   └── spiders/
+│       ├── __init__.py
+│       └── alkoteka.py
+└── tests/                   # Тесты проекта
+    ├── __init__.py
+    ├── unit/
+    │   ├── __init__.py
+    │   └── test_spider_unit.py
+    ├── integration/
+    │   ├── __init__.py
+    │   ├── test_format.py
+    │   └── test_project_structure.py
+    └── data/
+        └── __init__.py
+```
 
 ## Требования
 
 - Python 3.7+
 - Scrapy 2.0+
-
-## Лицензия
-
-Для тестового задания.
-
-
