@@ -1,0 +1,9 @@
+# Пример файла со списком URL для парсинга
+# Строки, начинающиеся с #, игнорируются
+# Одна ссылка на строку
+
+https://alkoteka.com/catalog/slaboalkogolnye-napitki-2
+https://alkoteka.com/catalog/vino
+https://alkoteka.com/catalog/krepkie-napitki
+
+
