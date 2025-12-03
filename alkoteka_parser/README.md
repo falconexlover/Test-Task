@@ -11,9 +11,8 @@
 - ✅ Загрузка списка URL из файла
 - ✅ Сбор всех обязательных полей согласно требованиям
 - ✅ Экспорт данных в JSON
-- ✅ Юнит-тесты для основной логики
-- ✅ Интеграционные тесты
-- ✅ Безопасная обработка данных с валидацией типов
+- ✅ Тестирование функционала
+- ✅ Безопасная обработка данных
 
 ## Использование
 
@@ -96,36 +95,23 @@ PROXY_LIST = [
 }
 ```
 
-## Тестирование
-
-Запуск юнит-тестов:
-```bash
-python -m pytest tests/unit/ -v
-```
-
-Запуск интеграционных тестов:
-```bash
-python -m pytest tests/integration/ -v
-```
-
 ## Архитектура
 
 ```
 ├── scrapy.cfg
 ├── requirements.txt
-├── README.md
+├── PROJECT_INFO.md          # Описание проекта для работодателя
+├── README.md                # Текущий файл
 ├── urls.txt                 # Файл со списком URL (пример)
 ├── urls_example.txt         # Пример файла с URL-ами
-├── script/
-│   └── run_tests.sh        # Скрипт для запуска всех тестов
 ├── alkoteka_parser/         # Основной модуль
 │   ├── __init__.py
-│   ├── items.py
-│   ├── middlewares.py
-│   ├── settings.py
+│   ├── items.py             # Структура данных
+│   ├── middlewares.py       # Middleware для региона и прокси
+│   ├── settings.py          # Настройки проекта
 │   └── spiders/
 │       ├── __init__.py
-│       └── alkoteka.py
+│       └── alkoteka.py      # Основной паук
 └── tests/                   # Тесты проекта
     ├── __init__.py
     ├── unit/
@@ -137,6 +123,18 @@ python -m pytest tests/integration/ -v
     │   └── test_project_structure.py
     └── data/
         └── __init__.py
+```
+
+## Тестирование
+
+Запуск юнит-тестов:
+```bash
+python -m pytest tests/unit/ -v
+```
+
+Запуск интеграционных тестов:
+```bash
+python -m pytest tests/integration/ -v
 ```
 
 ## Требования

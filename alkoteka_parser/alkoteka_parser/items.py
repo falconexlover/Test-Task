@@ -1,7 +1,6 @@
-# items.py
 import scrapy
 
-class AlkotekaItem(scrapy.Item): 
+class AlkotekaItem(scrapy.Item):
     timestamp = scrapy.Field()
     RPC = scrapy.Field()
     url = scrapy.Field()
